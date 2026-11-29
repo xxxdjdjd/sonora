@@ -6,6 +6,7 @@ mod client;
 mod collection;
 mod connect;
 mod feeds;
+mod hybrid;
 mod links;
 mod lyrics;
 mod playback;
@@ -16,11 +17,11 @@ mod session;
 mod wire;
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 
-use crate::playback::Factory;
 use music::{
     Capabilities, MusicApi as _, MusicProvider, PlaybackFactory, ProviderSession, RadioSeed, Shape,
 };
@@ -31,7 +32,6 @@ pub use lyrics::SpotifyLyrics;
 
 pub struct SpotifyProvider {
     account: Arc<auth::Account>,
-    browser_confirmation: fn() -> String,
 }
 
 impl SpotifyProvider {
@@ -43,18 +43,11 @@ impl SpotifyProvider {
     pub fn new(config: AuthConfig) -> Self {
         Self {
             account: Arc::new(auth::Account::new(config)),
-            browser_confirmation: String::new,
         }
     }
 
     pub fn from_env() -> Self {
         Self::new(AuthConfig::from_env())
-    }
-
-    /// Supplies the browser confirmation in the application's current language.
-    pub fn with_browser_confirmation(mut self, message: fn() -> String) -> Self {
-        self.browser_confirmation = message;
-        self
     }
 
     /// Looks up lyrics with the same Spotify session as playback and browsing.
@@ -63,12 +56,32 @@ impl SpotifyProvider {
     }
 
     async fn session(&self, session: session::Session) -> Result<ProviderSession> {
-        let client = SpotifyClient::new(session.clone());
+        let client = SpotifyClient::new(session);
         let profile = client.profile().await?;
-        let playback = Arc::new(Factory::new(session, client.connect_handle()));
+
+        // Spotify remains the source of catalogue data. YouTube Music supplies the actual
+        // audio engine; when no YouTube account is configured, its anonymous player is enough.
+        let youtube = youtube::YouTubeProvider::new();
+        let youtube_session = match youtube.restore().await {
+            Ok(Some(session)) => session,
+            Ok(None) => youtube.anonymous_session(),
+            Err(error) => {
+                log::warn!(
+                    "spotify: using anonymous YouTube playback after restore failed: {error:#}"
+                );
+                youtube.anonymous_session()
+            }
+        };
+        let spotify_api: Arc<dyn music::MusicApi> = Arc::new(client);
+        let playback = Arc::new(hybrid::Factory::new(
+            spotify_api.clone(),
+            youtube_session.api,
+            youtube_session.playback,
+            tokio::runtime::Handle::current(),
+        ));
         Ok(ProviderSession {
             profile,
-            api: Arc::new(client),
+            api: spotify_api,
             playback,
             shape: Shape::Saved,
             authenticated: true,
@@ -77,8 +90,11 @@ impl SpotifyProvider {
                 pins: true,
                 playlist_covers: true,
                 playlist_order: true,
-                download_gap: playback::DOWNLOAD_GAP,
-                qualities: playback::QUALITIES,
+                keeps: false,
+                downloads: false,
+                plain_downloads: false,
+                download_gap: Duration::ZERO,
+                qualities: youtube_session.capabilities.qualities,
                 ..Capabilities::ALL
             },
         })
@@ -104,7 +120,7 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn soloist(&self) -> bool {
-        soloist::supported()
+        false
     }
 
     fn link(&self, link: &str) -> Option<music::link::Linked> {
@@ -112,7 +128,7 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn sign_in_options(&self) -> Vec<music::SignIn> {
-        vec![music::SignIn::Default]
+        vec![music::SignIn::Secret]
     }
 
     fn abandon(&self) {
@@ -140,13 +156,22 @@ impl MusicProvider for SpotifyProvider {
 
     async fn sign_in(
         &self,
-        _method: music::SignIn,
+        method: music::SignIn,
         prompt: music::PromptSink,
-        _input: music::InputSource,
+        mut input: music::InputSource,
     ) -> Result<ProviderSession> {
-        let message = (self.browser_confirmation)();
-        let session = self.account.login(prompt, &message).await?;
-        self.session(session).await
+        match method {
+            music::SignIn::Secret => {
+                prompt(music::SignInPrompt::Secret);
+                let cookie = input
+                    .recv()
+                    .await
+                    .context("Spotify cookie sign-in was cancelled")?;
+                let session = self.account.login_with_cookie(&cookie).await?;
+                self.session(session).await
+            }
+            _ => Err(anyhow::anyhow!("Spotify sign-in requires your sp_dc cookie")),
+        }
     }
 
     /// Clears Sonora's Spotify login. Soloist keeps its separately paired login.

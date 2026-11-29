@@ -7443,6 +7443,7 @@ dependencies = [
  "sound",
  "spotifyapis",
  "tokio",
+ "youtube",
 ]
 
 [[package]]
