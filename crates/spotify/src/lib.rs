@@ -17,7 +17,7 @@ mod wire;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 
 use crate::playback::Factory;
