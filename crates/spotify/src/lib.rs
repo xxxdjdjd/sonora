@@ -112,7 +112,7 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn sign_in_options(&self) -> Vec<music::SignIn> {
-        vec![music::SignIn::Default]
+        vec![music::SignIn::Secret]
     }
 
     fn abandon(&self) {
