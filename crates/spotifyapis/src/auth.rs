@@ -351,7 +351,7 @@ impl OAuth {
         anyhow::ensure!(
             !cookie.is_empty()
                 && cookie.len() <= 4096
-                && cookie.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
+                && cookie.bytes().all(|byte| byte > 0x20 && byte != 0x7f && !matches!(byte, b';' | b',')),
             AuthError::Credentials
         );
         let login = begin_login(path)?;
@@ -672,7 +672,7 @@ struct WebTokenResponse {
     is_anonymous: bool,
 }
 #[derive(Deserialize)]
-struct ServerTime { server_time: u64 }
+struct ServerTime { #[serde(rename = "serverTime")] server_time: u64 }
 #[derive(Deserialize)]
 struct NuanceFile { content: String }
 #[derive(Deserialize)]
@@ -716,14 +716,10 @@ async fn web_cookie_token(cookie: &str) -> Result<(Token, String)> {
     let lifetime = Duration::from_millis(response.access_token_expiration_timestamp_ms.saturating_sub(now_ms));
     anyhow::ensure!(lifetime > Duration::from_secs(30), AuthError::Credentials);
     let token = Token::lasting(response.access_token, lifetime);
-    #[derive(Deserialize)]
-    struct Profile { id: String }
-    let profile = client.get("https://api.spotify.com/v1/me")
-        .bearer_auth(&token.access_token).send().await.context(AuthError::Network)?
-        .error_for_status().context("Spotify did not allow this cookie to read the account profile")?
-        .json::<Profile>().await.context("Spotify returned an invalid account profile")?;
-    anyhow::ensure!(!profile.id.is_empty(), AuthError::Credentials);
-    Ok((token, profile.id))
+    let username = crate::access_point::account_username(&token.access_token).await
+        .context("Spotify rejected the Web Player session")?;
+    anyhow::ensure!(!username.is_empty(), AuthError::Credentials);
+    Ok((token, username))
 }
 
 fn totp(secret: &str, server_time: u64) -> Result<String> {
