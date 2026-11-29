@@ -62,13 +62,10 @@ impl SpotifyProvider {
         let youtube = youtube::YouTubeProvider::new();
         let youtube_session = match youtube.restore().await {
             Ok(Some(session)) => session,
-            Ok(None) | Err(_) => {
-                let (_input, receiver) = tokio::sync::mpsc::unbounded_channel();
-                youtube.sign_in(
-                    music::SignIn::Anonymous,
-                    Arc::new(|_| {}),
-                    receiver,
-                ).await?
+            Ok(None) => youtube.anonymous_session(),
+            Err(error) => {
+                log::warn!("spotify: using anonymous YouTube playback after restore failed: {error:#}");
+                youtube.anonymous_session()
             }
         };
         let spotify_api: Arc<dyn music::MusicApi> = Arc::new(client);
