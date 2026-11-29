@@ -11,6 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use reqwest::{StatusCode, Url};
 use ring::digest::{SHA256, digest};
+use ring::hmac;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
+const WEB_TOKEN_URL: &str = "https://open.spotify.com/api/token";
+const SERVER_TIME_URL: &str = "https://open.spotify.com/api/server-time";
+const TOTP_SECRET_URL: &str = "https://api.github.com/gists/22ed9c6ba463899e933427f7de1f0eef";
+const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const EXPIRY_MARGIN: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
@@ -245,6 +250,8 @@ enum Renewal {
     Refresh,
     /// A login5 login with a reusable credential, for a sign-in carried over from librespot.
     Login5,
+    /// A Web Player token renewed with the listener cookie.
+    WebCookie,
 }
 
 impl Renewal {
@@ -331,6 +338,40 @@ impl OAuth {
         anyhow::ensure!(saved(&login)?.is_none(), AuthError::Cancelled);
         write(&login, &stored)?;
         let token = Token::lasting(granted.access_token, granted.lifetime);
+        Ok(Self::new(login.as_ref().clone(), stored, Some(token)))
+    }
+
+    /// Signs in with a user-supplied Spotify Web Player cookie.
+    pub async fn login_with_cookie(
+        path: PathBuf,
+        client_id: &str,
+        cookie: &str,
+    ) -> Result<Arc<Self>> {
+        let cookie = cookie.trim();
+        anyhow::ensure!(
+            !cookie.is_empty()
+                && cookie.len() <= 4096
+                && cookie.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
+            AuthError::Credentials
+        );
+        let login = begin_login(path)?;
+        let (token, username) = web_cookie_token(cookie).await?;
+        let stored = Stored {
+            client_id: client_id.to_owned(),
+            username,
+            refresh_token: cookie.to_owned(),
+            renewal: Renewal::WebCookie,
+            device_id: String::new(),
+        };
+        let mut file = lock_file()?;
+        let ticket = Arc::downgrade(&login);
+        let index = file
+            .iter()
+            .position(|active| active.ptr_eq(&ticket))
+            .context(AuthError::Cancelled)?;
+        file.swap_remove(index);
+        anyhow::ensure!(saved(&login)?.is_none(), AuthError::Cancelled);
+        write(&login, &stored)?;
         Ok(Self::new(login.as_ref().clone(), stored, Some(token)))
     }
 
@@ -527,6 +568,10 @@ impl OAuth {
                 .unwrap_or(&grant.refresh_token)
                 .clone())
         })?;
+        if self.renewal == Renewal::WebCookie {
+            let (token, _) = web_cookie_token(&refresh_token).await?;
+            return Ok(token);
+        }
         if self.renewal == Renewal::Login5 {
             let credential = STANDARD
                 .decode(&refresh_token)
@@ -616,6 +661,104 @@ impl From<TokenResponse> for Token {
             Duration::from_secs(response.expires_in),
         )
     }
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebTokenResponse {
+    access_token: String,
+    access_token_expiration_timestamp_ms: u64,
+    is_anonymous: bool,
+}
+#[derive(Deserialize)]
+struct ServerTime { server_time: u64 }
+#[derive(Deserialize)]
+struct NuanceFile { content: String }
+#[derive(Deserialize)]
+struct NuanceGist { files: std::collections::HashMap<String, NuanceFile> }
+#[derive(Deserialize)]
+struct Nuance { s: String, v: u32 }
+
+async fn web_cookie_token(cookie: &str) -> Result<(Token, String)> {
+    let client = reqwest::Client::builder().user_agent(WEB_USER_AGENT)
+        .timeout(TOKEN_TIMEOUT).build()?;
+    let gist = client.get(TOTP_SECRET_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send().await.context(AuthError::Network)?.error_for_status()
+        .context(AuthError::Network)?.json::<NuanceGist>().await?;
+    let file = gist.files.values().next().context("Spotify TOTP secret source returned no files")?;
+    let versions: Vec<Nuance> = serde_json::from_str(&file.content)
+        .context("Spotify TOTP secret source was malformed")?;
+    let nuance = versions.into_iter().max_by_key(|item| item.v)
+        .context("Spotify TOTP secret source contained no versions")?;
+    let server_time = client.get(SERVER_TIME_URL).send().await
+        .context(AuthError::Network)?.error_for_status().context(AuthError::Network)?
+        .json::<ServerTime>().await?.server_time;
+    let code = totp(&nuance.s, server_time)?;
+    let version = nuance.v.to_string();
+    let response = client.get(WEB_TOKEN_URL)
+        .query(&[
+            ("reason", "transport"),
+            ("productType", "web-player"),
+            ("totp", code.as_str()),
+            ("totpServer", code.as_str()),
+            ("totpVer", version.as_str()),
+        ])
+        .header("Cookie", format!("sp_dc={cookie}"))
+        .header("Accept", "application/json")
+        .send().await.context(AuthError::Network)?
+        .error_for_status().context(AuthError::Credentials)?
+        .json::<WebTokenResponse>().await
+        .context("Spotify returned an invalid Web Player token response")?;
+    anyhow::ensure!(!response.is_anonymous && !response.access_token.is_empty(), AuthError::Credentials);
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
+    let lifetime = Duration::from_millis(response.access_token_expiration_timestamp_ms.saturating_sub(now_ms));
+    anyhow::ensure!(lifetime > Duration::from_secs(30), AuthError::Credentials);
+    let token = Token::lasting(response.access_token, lifetime);
+    #[derive(Deserialize)]
+    struct Profile { id: String }
+    let profile = client.get("https://api.spotify.com/v1/me")
+        .bearer_auth(&token.access_token).send().await.context(AuthError::Network)?
+        .error_for_status().context("Spotify did not allow this cookie to read the account profile")?
+        .json::<Profile>().await.context("Spotify returned an invalid account profile")?;
+    anyhow::ensure!(!profile.id.is_empty(), AuthError::Credentials);
+    Ok((token, profile.id))
+}
+
+fn totp(secret: &str, server_time: u64) -> Result<String> {
+    let key = base32(secret)?;
+    let counter = server_time / 30;
+    let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key), &counter.to_be_bytes());
+    let bytes = digest.as_ref();
+    let offset = (bytes[bytes.len() - 1] & 0x0f) as usize;
+    let binary = (u32::from(bytes[offset] & 0x7f) << 24)
+        | (u32::from(bytes[offset + 1]) << 16)
+        | (u32::from(bytes[offset + 2]) << 8)
+        | u32::from(bytes[offset + 3]);
+    Ok(format!("{:06}", binary % 1_000_000))
+}
+
+fn base32(input: &str) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer = 0_u32;
+    let mut bits = 0_u8;
+    for byte in input.bytes().filter(|byte| *byte != b'=') {
+        let upper = byte.to_ascii_uppercase();
+        let value = match upper {
+            b'A'..=b'Z' => upper - b'A',
+            b'2'..=b'7' => upper - b'2' + 26,
+            _ => anyhow::bail!("Spotify TOTP secret was not valid Base32"),
+        };
+        buffer = (buffer << 5) | u32::from(value);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((buffer >> bits) as u8);
+        }
+    }
+    anyhow::ensure!(!output.is_empty(), "Spotify TOTP secret was empty");
+    Ok(output)
 }
 
 /// Exchanges an authorization code or renews a refresh grant at Spotify Accounts.
