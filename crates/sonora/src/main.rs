@@ -129,8 +129,7 @@ fn main() -> ExitCode {
 
         let database = storage::Database::standard();
         let spotify = Arc::new(
-            spotify::SpotifyProvider::from_env()
-                .with_browser_confirmation(|| i18n::t!("login-browser-confirmed").to_string()),
+            spotify::SpotifyProvider::from_env(),
         );
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
             Arc::new(youtube::YouTubeProvider::new()),
