@@ -119,7 +119,7 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn soloist(&self) -> bool {
-        soloist::supported()
+        false
     }
 
     fn link(&self, link: &str) -> Option<music::link::Linked> {
