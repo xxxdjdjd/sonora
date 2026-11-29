@@ -41,7 +41,9 @@ impl SpotifyProvider {
     }
 
     pub fn new(config: AuthConfig) -> Self {
-        Self { account: Arc::new(auth::Account::new(config)) }
+        Self {
+            account: Arc::new(auth::Account::new(config)),
+        }
     }
 
     pub fn from_env() -> Self {
@@ -64,7 +66,9 @@ impl SpotifyProvider {
             Ok(Some(session)) => session,
             Ok(None) => youtube.anonymous_session(),
             Err(error) => {
-                log::warn!("spotify: using anonymous YouTube playback after restore failed: {error:#}");
+                log::warn!(
+                    "spotify: using anonymous YouTube playback after restore failed: {error:#}"
+                );
                 youtube.anonymous_session()
             }
         };
@@ -158,7 +162,10 @@ impl MusicProvider for SpotifyProvider {
         match method {
             music::SignIn::Secret => {
                 prompt(music::SignInPrompt::Secret);
-                let cookie = input.recv().await.context("Spotify cookie sign-in was cancelled")?;
+                let cookie = input
+                    .recv()
+                    .await
+                    .context("Spotify cookie sign-in was cancelled")?;
                 let session = self.account.login_with_cookie(&cookie).await?;
                 self.session(session).await
             }
