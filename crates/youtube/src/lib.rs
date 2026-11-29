@@ -195,6 +195,12 @@ impl YouTubeProvider {
         }
     }
 
+    /// An ephemeral anonymous session for other providers that borrow YouTube playback.
+    /// Unlike signing in as a guest, this does not replace or persist the listener's saved cookies.
+    pub fn anonymous_session(&self) -> ProviderSession {
+        self.guest_session(self.guest_client())
+    }
+
     fn guest_session(&self, api: Arc<YtMusic>) -> ProviderSession {
         ProviderSession {
             profile: UserProfile {
