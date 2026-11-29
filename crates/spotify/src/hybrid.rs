@@ -14,6 +14,7 @@ pub struct Factory {
     spotify: Arc<dyn MusicApi>,
     youtube: Arc<dyn MusicApi>,
     playback: Arc<dyn PlaybackFactory>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl Factory {
@@ -21,11 +22,13 @@ impl Factory {
         spotify: Arc<dyn MusicApi>,
         youtube: Arc<dyn MusicApi>,
         playback: Arc<dyn PlaybackFactory>,
+        runtime: tokio::runtime::Handle,
     ) -> Self {
         Self {
             spotify,
             youtube,
             playback,
+            runtime,
         }
     }
 }
@@ -42,6 +45,7 @@ impl PlaybackFactory for Factory {
                 inner: player,
                 spotify: self.spotify.clone(),
                 youtube: self.youtube.clone(),
+                runtime: self.runtime.clone(),
                 ids: ids.clone(),
                 errors,
             }),
@@ -62,6 +66,7 @@ struct HybridPlayer {
     inner: Arc<dyn Player>,
     spotify: Arc<dyn MusicApi>,
     youtube: Arc<dyn MusicApi>,
+    runtime: tokio::runtime::Handle,
     /// Spotify track ID -> YouTube video ID and the reverse.
     ids: Arc<Mutex<HashMap<String, String>>>,
     errors: mpsc::UnboundedSender<PlaybackEvent>,
@@ -76,9 +81,7 @@ impl HybridPlayer {
         let ids = self.ids.clone();
         let errors = self.errors.clone();
 
-        tokio::runtime::Handle::try_current()
-            .context("YouTube playback needs Sonora's async runtime")?
-            .spawn(async move {
+        self.runtime.spawn(async move {
                 let result = async {
                     let video_id = if let Some(found) = ids
                         .lock()
