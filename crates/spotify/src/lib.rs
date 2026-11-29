@@ -77,6 +77,7 @@ impl SpotifyProvider {
             spotify_api.clone(),
             youtube_session.api,
             youtube_session.playback,
+            tokio::runtime::Handle::current(),
         ));
         Ok(ProviderSession {
             profile,
