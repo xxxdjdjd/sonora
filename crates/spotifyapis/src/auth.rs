@@ -347,7 +347,12 @@ impl OAuth {
         client_id: &str,
         cookie: &str,
     ) -> Result<Arc<Self>> {
-        let cookie = cookie.trim();
+        let supplied = cookie.trim();
+        let cookie = supplied
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("sp_dc="))
+            .or_else(|| supplied.strip_prefix("sp_dc="))
+            .unwrap_or(supplied);
         anyhow::ensure!(
             !cookie.is_empty()
                 && cookie.len() <= 4096
