@@ -10,7 +10,7 @@ use spotifyapis::access_point::AudioKeyError;
 use spotifyapis::auth::{AuthError, OAuth};
 use tokio::sync::Mutex;
 
-use music::{PromptSink, SignInFailure, SignInProblem, SignInPrompt, credentials};
+use music::{SignInFailure, SignInProblem, credentials};
 
 use super::session::Session;
 
@@ -46,35 +46,6 @@ impl Account {
             restoring: Mutex::new(()),
             cached: SyncMutex::default(),
         }
-    }
-
-    pub(super) async fn login(&self, prompt: PromptSink, success_message: &str) -> Result<Session> {
-        let path = self.config.credential_path()?;
-        let device = device_id(&self.config.cache_dir)?;
-        let (before, login) = {
-            let cached = self.cached.lock().unwrap();
-            let login = OAuth::login(
-                path,
-                &self.config.client_id,
-                &self.config.redirect_uri,
-                success_message,
-                |url| {
-                    prompt(SignInPrompt::Url(url.to_owned()));
-                    open::that_in_background(url);
-                },
-            );
-            (cached.generation, login)
-        };
-        let oauth = login.await.map_err(sign_in_error)?;
-        let mut cached = self.cached.lock().unwrap();
-        if before != cached.generation || !oauth.has_current_grant() {
-            return Err(SignInFailure(SignInProblem::Cancelled).into());
-        }
-        // a fresh sign-in replaces an older build's, which must not come back if this one ends
-        credentials::remove(&self.config.legacy_file());
-        let session = Session::new(oauth, device);
-        cached.session = Some(session.clone());
-        Ok(session)
     }
 
     pub(super) async fn login_with_cookie(&self, cookie: &str) -> Result<Session> {
