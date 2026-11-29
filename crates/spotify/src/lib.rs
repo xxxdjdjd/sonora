@@ -6,6 +6,7 @@ mod client;
 mod collection;
 mod connect;
 mod feeds;
+mod hybrid;
 mod links;
 mod lyrics;
 mod playback;
@@ -16,6 +17,7 @@ mod session;
 mod wire;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -63,12 +65,32 @@ impl SpotifyProvider {
     }
 
     async fn session(&self, session: session::Session) -> Result<ProviderSession> {
-        let client = SpotifyClient::new(session.clone());
+        let client = SpotifyClient::new(session);
         let profile = client.profile().await?;
-        let playback = Arc::new(Factory::new(session, client.connect_handle()));
+
+        // Spotify remains the source of catalogue data. YouTube Music supplies the actual
+        // audio engine; when no YouTube account is configured, its anonymous player is enough.
+        let youtube = youtube::YouTubeProvider::new();
+        let youtube_session = match youtube.restore().await {
+            Ok(Some(session)) => session,
+            Ok(None) | Err(_) => {
+                let (_input, receiver) = tokio::sync::mpsc::unbounded_channel();
+                youtube.sign_in(
+                    music::SignIn::Anonymous,
+                    Arc::new(|_| {}),
+                    receiver,
+                ).await?
+            }
+        };
+        let spotify_api: Arc<dyn music::MusicApi> = Arc::new(client);
+        let playback = Arc::new(hybrid::Factory::new(
+            spotify_api.clone(),
+            youtube_session.api,
+            youtube_session.playback,
+        ));
         Ok(ProviderSession {
             profile,
-            api: Arc::new(client),
+            api: spotify_api,
             playback,
             shape: Shape::Saved,
             authenticated: true,
@@ -77,8 +99,11 @@ impl SpotifyProvider {
                 pins: true,
                 playlist_covers: true,
                 playlist_order: true,
-                download_gap: playback::DOWNLOAD_GAP,
-                qualities: playback::QUALITIES,
+                keeps: false,
+                downloads: false,
+                plain_downloads: false,
+                download_gap: Duration::ZERO,
+                qualities: youtube_session.capabilities.qualities,
                 ..Capabilities::ALL
             },
         })
