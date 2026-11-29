@@ -351,7 +351,9 @@ impl OAuth {
         anyhow::ensure!(
             !cookie.is_empty()
                 && cookie.len() <= 4096
-                && cookie.bytes().all(|byte| byte > 0x20 && byte != 0x7f && !matches!(byte, b';' | b',')),
+                && cookie.bytes().all(|byte| {
+                    byte > 0x20 && byte != 0x7f && !matches!(byte, b';' | b',')
+                }),
             AuthError::Credentials
         );
         let login = begin_login(path)?;
@@ -671,33 +673,69 @@ struct WebTokenResponse {
     access_token_expiration_timestamp_ms: u64,
     is_anonymous: bool,
 }
+
 #[derive(Deserialize)]
-struct ServerTime { #[serde(rename = "serverTime")] server_time: u64 }
+struct ServerTime {
+    #[serde(rename = "serverTime")]
+    server_time: u64,
+}
+
 #[derive(Deserialize)]
-struct NuanceFile { content: String }
+struct NuanceFile {
+    content: String,
+}
+
 #[derive(Deserialize)]
-struct NuanceGist { files: std::collections::HashMap<String, NuanceFile> }
+struct NuanceGist {
+    files: std::collections::HashMap<String, NuanceFile>,
+}
+
 #[derive(Deserialize)]
-struct Nuance { s: String, v: u32 }
+struct Nuance {
+    s: String,
+    v: u32,
+}
 
 async fn web_cookie_token(cookie: &str) -> Result<(Token, String)> {
-    let client = reqwest::Client::builder().user_agent(WEB_USER_AGENT)
-        .timeout(TOKEN_TIMEOUT).build()?;
-    let gist = client.get(TOTP_SECRET_URL)
+    let client = reqwest::Client::builder()
+        .user_agent(WEB_USER_AGENT)
+        .timeout(TOKEN_TIMEOUT)
+        .build()?;
+    let gist = client
+        .get(TOTP_SECRET_URL)
         .header("Accept", "application/vnd.github+json")
-        .send().await.context(AuthError::Network)?.error_for_status()
-        .context(AuthError::Network)?.json::<NuanceGist>().await?;
-    let file = gist.files.values().next().context("Spotify TOTP secret source returned no files")?;
+        .send()
+        .await
+        .context(AuthError::Network)?
+        .error_for_status()
+        .context(AuthError::Network)?
+        .json::<NuanceGist>()
+        .await?;
+    let file = gist
+        .files
+        .values()
+        .next()
+        .context("Spotify TOTP secret source returned no files")?;
     let versions: Vec<Nuance> = serde_json::from_str(&file.content)
         .context("Spotify TOTP secret source was malformed")?;
-    let nuance = versions.into_iter().max_by_key(|item| item.v)
+    let nuance = versions
+        .into_iter()
+        .max_by_key(|item| item.v)
         .context("Spotify TOTP secret source contained no versions")?;
-    let server_time = client.get(SERVER_TIME_URL).send().await
-        .context(AuthError::Network)?.error_for_status().context(AuthError::Network)?
-        .json::<ServerTime>().await?.server_time;
+    let server_time = client
+        .get(SERVER_TIME_URL)
+        .send()
+        .await
+        .context(AuthError::Network)?
+        .error_for_status()
+        .context(AuthError::Network)?
+        .json::<ServerTime>()
+        .await?
+        .server_time;
     let code = totp(&nuance.s, server_time)?;
     let version = nuance.v.to_string();
-    let response = client.get(WEB_TOKEN_URL)
+    let response = client
+        .get(WEB_TOKEN_URL)
         .query(&[
             ("reason", "transport"),
             ("productType", "web-player"),
@@ -707,25 +745,43 @@ async fn web_cookie_token(cookie: &str) -> Result<(Token, String)> {
         ])
         .header("Cookie", format!("sp_dc={cookie}"))
         .header("Accept", "application/json")
-        .send().await.context(AuthError::Network)?
-        .error_for_status().context(AuthError::Credentials)?
-        .json::<WebTokenResponse>().await
+        .send()
+        .await
+        .context(AuthError::Network)?
+        .error_for_status()
+        .context(AuthError::Credentials)?
+        .json::<WebTokenResponse>()
+        .await
         .context("Spotify returned an invalid Web Player token response")?;
-    anyhow::ensure!(!response.is_anonymous && !response.access_token.is_empty(), AuthError::Credentials);
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-    let lifetime = Duration::from_millis(response.access_token_expiration_timestamp_ms.saturating_sub(now_ms));
+    anyhow::ensure!(
+        !response.is_anonymous && !response.access_token.is_empty(),
+        AuthError::Credentials
+    );
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as u64;
+    let lifetime = Duration::from_millis(
+        response
+            .access_token_expiration_timestamp_ms
+            .saturating_sub(now_ms),
+    );
     anyhow::ensure!(lifetime > Duration::from_secs(30), AuthError::Credentials);
     let token = Token::lasting(response.access_token, lifetime);
-    let username = crate::access_point::account_username(&token.access_token).await
+    let username = crate::access_point::account_username(&token.access_token)
+        .await
         .context("Spotify rejected the Web Player session")?;
     anyhow::ensure!(!username.is_empty(), AuthError::Credentials);
     Ok((token, username))
 }
 
+/// Generates a six-digit TOTP from Spotify's current Base32 secret.
 fn totp(secret: &str, server_time: u64) -> Result<String> {
     let key = base32(secret)?;
     let counter = server_time / 30;
-    let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key), &counter.to_be_bytes());
+    let digest = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &key),
+        &counter.to_be_bytes(),
+    );
     let bytes = digest.as_ref();
     let offset = (bytes[bytes.len() - 1] & 0x0f) as usize;
     let binary = (u32::from(bytes[offset] & 0x7f) << 24)
