@@ -5,8 +5,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::{
-    Fraction, MusicApi, PlaybackConfig, PlaybackEvent, PlaybackEvents, PlaybackFactory,
-    Player, Spectrum, Track,
+    MusicApi, PlaybackConfig, PlaybackEvent, PlaybackEvents, PlaybackFactory, Player, Spectrum,
+    Track,
 };
 use tokio::sync::mpsc;
 
@@ -22,7 +22,11 @@ impl Factory {
         youtube: Arc<dyn MusicApi>,
         playback: Arc<dyn PlaybackFactory>,
     ) -> Self {
-        Self { spotify, youtube, playback }
+        Self {
+            spotify,
+            youtube,
+            playback,
+        }
     }
 }
 
@@ -32,6 +36,7 @@ impl PlaybackFactory for Factory {
         let player: Arc<dyn Player> = Arc::from(player);
         let ids = Arc::new(Mutex::new(HashMap::<String, String>::new()));
         let (errors, error_events) = mpsc::unbounded_channel();
+
         (
             Box::new(HybridPlayer {
                 inner: player,
@@ -40,7 +45,11 @@ impl PlaybackFactory for Factory {
                 ids: ids.clone(),
                 errors,
             }),
-            Box::new(HybridEvents { inner: events, ids, errors: error_events }),
+            Box::new(HybridEvents {
+                inner: events,
+                ids,
+                errors: error_events,
+            }),
         )
     }
 
@@ -66,33 +75,48 @@ impl HybridPlayer {
         let player = self.inner.clone();
         let ids = self.ids.clone();
         let errors = self.errors.clone();
+
         tokio::runtime::Handle::try_current()
             .context("YouTube playback needs Sonora's async runtime")?
             .spawn(async move {
                 let result = async {
-                    let video_id = if let Some(found) = ids.lock().ok().and_then(|map| map.get(&id).cloned()) {
+                    let video_id = if let Some(found) = ids
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&id).cloned())
+                    {
                         found
                     } else {
-                        let track = spotify.track(&id).await
+                        let track = spotify
+                            .track(&id)
+                            .await
                             .with_context(|| format!("cannot read Spotify track {id}"))?;
                         let query = format!("{} {}", track.name, track.artists);
-                        let matches = youtube.search(&query).await
+                        let matches = youtube
+                            .search(&query)
+                            .await
                             .context("YouTube Music search failed")?;
                         let candidate = choose_match(&track, matches)
                             .context("YouTube Music did not find a playable match")?;
-                        let video_id = candidate.id.context("YouTube Music result had no video ID")?;
+                        let video_id = candidate
+                            .id
+                            .context("YouTube Music result had no video ID")?;
+
                         if let Ok(mut map) = ids.lock() {
                             map.insert(id.clone(), video_id.clone());
                             map.insert(video_id.clone(), id.clone());
                         }
                         video_id
                     };
+
                     match mode {
                         LoadMode::Play { seamless } => player.load(&video_id, at, seamless),
                         LoadMode::Paused => player.load_paused_at(&video_id, at),
                         LoadMode::Preload { segue } => player.preload(&video_id, segue),
                     }
-                }.await;
+                }
+                .await;
+
                 if let Err(error) = result {
                     log::warn!("spotify/youtube playback: {error:#}");
                     let _ = errors.send(PlaybackEvent::Unavailable {
@@ -101,6 +125,7 @@ impl HybridPlayer {
                     });
                 }
             });
+
         Ok(())
     }
 }
@@ -113,21 +138,37 @@ enum LoadMode {
 
 fn choose_match(original: &Track, matches: Vec<Track>) -> Option<Track> {
     let wanted = normalise(&original.name);
-    matches.into_iter()
+
+    matches
+        .into_iter()
         .filter(|track| track.playable && track.id.is_some())
         .max_by_key(|track| {
             let title = normalise(&track.name);
             let artist = normalise(&track.artists);
-            let title_score = if title == wanted { 100 } else if title.contains(&wanted) || wanted.contains(&title) { 50 } else { 0 };
-            let artist_score = if artist.contains(&normalise(&original.artists)) { 30 } else { 0 };
+            let title_score = if title == wanted {
+                100
+            } else if title.contains(&wanted) || wanted.contains(&title) {
+                50
+            } else {
+                0
+            };
+            let artist_score = if artist.contains(&normalise(&original.artists)) {
+                30
+            } else {
+                0
+            };
             let duration_delta = track.duration.abs_diff(original.duration).as_secs();
+
             title_score + artist_score - duration_delta.min(120) as i32
         })
 }
 
 fn normalise(value: &str) -> String {
-    value.chars().filter(|character| character.is_alphanumeric())
-        .flat_map(char::to_lowercase).collect()
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 impl Player for HybridPlayer {
@@ -143,12 +184,29 @@ impl Player for HybridPlayer {
         self.schedule(track_id, Duration::ZERO, LoadMode::Preload { segue })
     }
 
-    fn unline(&self) { self.inner.unline(); }
-    fn play(&self) { self.inner.play(); }
-    fn pause(&self) { self.inner.pause(); }
-    fn seek(&self, position: Duration) { self.inner.seek(position); }
-    fn set_gain(&self, gain: f32) { self.inner.set_gain(gain); }
-    fn spectrum(&self) -> Option<Spectrum> { self.inner.spectrum() }
+    fn unline(&self) {
+        self.inner.unline();
+    }
+
+    fn play(&self) {
+        self.inner.play();
+    }
+
+    fn pause(&self) {
+        self.inner.pause();
+    }
+
+    fn seek(&self, position: Duration) {
+        self.inner.seek(position);
+    }
+
+    fn set_gain(&self, gain: f32) {
+        self.inner.set_gain(gain);
+    }
+
+    fn spectrum(&self) -> Option<Spectrum> {
+        self.inner.spectrum()
+    }
 }
 
 struct HybridEvents {
@@ -173,17 +231,23 @@ fn spotify_id(ids: &Arc<Mutex<HashMap<String, String>>>, youtube_id: &str) -> Op
 
 fn map_event(event: PlaybackEvent, ids: &Arc<Mutex<HashMap<String, String>>>) -> PlaybackEvent {
     let map = |id: Option<String>| id.and_then(|id| spotify_id(ids, &id));
+
     match event {
         PlaybackEvent::Loading { id, at } => PlaybackEvent::Loading { id: map(id), at },
         PlaybackEvent::Playing { id, at } => PlaybackEvent::Playing { id: map(id), at },
         PlaybackEvent::Paused { id, at } => PlaybackEvent::Paused { id: map(id), at },
         PlaybackEvent::Position { id, at } => PlaybackEvent::Position { id: map(id), at },
         PlaybackEvent::Seeked { id, at } => PlaybackEvent::Seeked { id: map(id), at },
-        PlaybackEvent::Length { id, duration } => PlaybackEvent::Length { id: map(id), duration },
+        PlaybackEvent::Length { id, duration } => {
+            PlaybackEvent::Length { id: map(id), duration }
+        }
         PlaybackEvent::Downloaded { id } => PlaybackEvent::Downloaded { id: map(id) },
         PlaybackEvent::Ended { id } => PlaybackEvent::Ended { id: map(id) },
         PlaybackEvent::SteppedBack { id } => PlaybackEvent::SteppedBack { id: map(id) },
-        PlaybackEvent::Unavailable { id, timed_out } => PlaybackEvent::Unavailable { id: map(id), timed_out },
+        PlaybackEvent::Unavailable { id, timed_out } => PlaybackEvent::Unavailable {
+            id: map(id),
+            timed_out,
+        },
         PlaybackEvent::Throttled { id } => PlaybackEvent::Throttled { id: map(id) },
         PlaybackEvent::OutputChanged { heard } => PlaybackEvent::OutputChanged {
             heard: heard.and_then(|(id, at)| spotify_id(ids, &id).map(|id| (id, at))),
