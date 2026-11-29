@@ -140,13 +140,19 @@ impl MusicProvider for SpotifyProvider {
 
     async fn sign_in(
         &self,
-        _method: music::SignIn,
+        method: music::SignIn,
         prompt: music::PromptSink,
-        _input: music::InputSource,
+        mut input: music::InputSource,
     ) -> Result<ProviderSession> {
-        let message = (self.browser_confirmation)();
-        let session = self.account.login(prompt, &message).await?;
-        self.session(session).await
+        match method {
+            music::SignIn::Secret => {
+                prompt(music::SignInPrompt::Secret);
+                let cookie = input.recv().await.context("Spotify cookie sign-in was cancelled")?;
+                let session = self.account.login_with_cookie(&cookie).await?;
+                self.session(session).await
+            }
+            _ => Err(anyhow::anyhow!("Spotify sign-in requires your sp_dc cookie")),
+        }
     }
 
     /// Clears Sonora's Spotify login. Soloist keeps its separately paired login.
