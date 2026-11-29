@@ -77,6 +77,25 @@ impl Account {
         Ok(session)
     }
 
+    pub(super) async fn login_with_cookie(&self, cookie: &str) -> Result<Session> {
+        let path = self.config.credential_path()?;
+        let device = device_id(&self.config.cache_dir)?;
+        let (before, login) = {
+            let cached = self.cached.lock().unwrap();
+            let login = OAuth::login_with_cookie(path, &self.config.client_id, cookie);
+            (cached.generation, login)
+        };
+        let oauth = login.await.map_err(sign_in_error)?;
+        let mut cached = self.cached.lock().unwrap();
+        if before != cached.generation || !oauth.has_current_grant() {
+            return Err(SignInFailure(SignInProblem::Cancelled).into());
+        }
+        credentials::remove(&self.config.legacy_file());
+        let session = Session::new(oauth, device);
+        cached.session = Some(session.clone());
+        Ok(session)
+    }
+
     pub(super) async fn session(&self) -> Result<Option<Session>> {
         let _restore = self.restoring.lock().await;
         let before = {
