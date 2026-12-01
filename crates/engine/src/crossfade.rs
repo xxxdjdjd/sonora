@@ -124,6 +124,26 @@ mod tests {
     }
 
     #[test]
+    fn equal_power_curve_keeps_both_tracks_audible_in_the_middle() {
+        let mut fade = Crossfade::new(Duration::from_secs(1), 3);
+        let mut output = Vec::new();
+        fade.mix_into(&[1.0; 3], &[1.0; 3], 1, &mut output);
+        let expected = 2.0_f32.sqrt();
+        assert!((output[1] - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn completed_transition_does_not_append_or_advance_again() {
+        let mut fade = Crossfade::new(Duration::from_secs(1), 2);
+        let mut output = Vec::new();
+        assert_eq!(fade.mix_into(&[1.0; 2], &[0.0; 2], 1, &mut output), 2);
+        let previous = output.clone();
+        assert_eq!(fade.mix_into(&[1.0; 2], &[0.0; 2], 1, &mut output), 0);
+        assert_eq!(output, previous);
+        assert_eq!(fade.elapsed_frames(), 2);
+    }
+
+    #[test]
     fn ignores_incomplete_frames_and_zero_channels() {
         let mut fade = Crossfade::new(Duration::from_secs(1), 2);
         let mut output = Vec::new();
