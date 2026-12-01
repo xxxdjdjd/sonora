@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - feature/automix-engine
+  pull_request:
+    branches:
+      - feature/sp-dc-youtube-music
   workflow_dispatch:
 
 permissions:
